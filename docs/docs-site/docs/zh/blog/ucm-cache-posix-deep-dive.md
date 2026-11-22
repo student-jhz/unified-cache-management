@@ -10,7 +10,7 @@ cover: assets/images/blog/UCM-logo.png
 
 `Cache|Posix` 是 UCM 最直观的一条外部 KV Cache 链路：`Cache` 负责设备内存与主机内存之间的搬运，`Posix` 负责主机内存与 SSD、本地文件系统或 NFS 之间的持久化。它让前缀缓存越过 HBM 容量和进程生命周期，变成可跨请求、跨进程、跨实例复用的资源。
 
-本文把这条链路放到两类部署里看：**PD 混合**指 Prefill 和 Decode 在同一个推理实例内执行；**PD 分离**指两者在不同实例上执行。PD 分离又分“共享存储交接”和“传输连接器交接”两条路径。文中的流程图都由按钮逐步推进，每一步对应一个真实模块或接口动作。
+本文把这条链路放到两类部署里看：**PD 混合**指 Prefill 和 Decode 在同一个推理实例内执行；**PD 分离**指两者在不同实例上执行，本文聚焦传输连接器路径。文中的流程图都由按钮逐步推进，每一步对应一个真实模块或接口动作。
 
 ## 先明确三个边界
 
@@ -58,42 +58,6 @@ PD 混合适用于中小规模部署或单实例服务。Prefill 与 Decode 共�
   </div>
 </div>
 
-## PD 分离：共享存储交接
-
-共享存储方案中，Prefill 和 Decode 都接入同一个 UCM 命名空间。请求先到 Prefill，再由代理或路由器转发到 Decode。UCM 不直接知道对端实例，双方通过“同一份存储”完成交接。
-
-<div class="ucm-flow" data-stepflow>
-  <div class="ucm-flow__header">
-    <h3>共享存储 PD 分离流程</h3>
-    <div class="ucm-flow__controls">
-      <button class="ucm-btn" type="button" data-flow-prev>上一步</button>
-      <button class="ucm-btn ucm-btn--primary" type="button" data-flow-next>下一步</button>
-      <button class="ucm-btn" type="button" data-flow-reset>重置</button>
-    </div>
-    <div class="ucm-flow__progress" aria-live="polite"><span data-flow-count>1 / 8</span></div>
-  </div>
-  <div class="ucm-flow__diagram">
-    <div class="ucm-node" data-node="router"><strong>Router / Proxy</strong><small>先 Prefill 后 Decode</small></div>
-    <div class="ucm-node" data-node="prefill"><strong>Prefill 实例</strong><small>计算提示词 KV</small></div>
-    <div class="ucm-node" data-node="plookup"><strong>UCM 查询</strong><small>复用已有外部前缀</small></div>
-    <div class="ucm-node" data-node="shared"><strong>共享 Posix</strong><small>SSD 或 NFS 命名空间</small></div>
-    <div class="ucm-node" data-node="decode"><strong>Decode 实例</strong><small>查找同一批块</small></div>
-    <div class="ucm-node" data-node="dload"><strong>Decode 加载</strong><small>从共享存储读 KV</small></div>
-    <div class="ucm-node" data-node="generate"><strong>生成 token</strong><small>Decode 执行</small></div>
-    <div class="ucm-node" data-node="fallback"><strong>回退</strong><small>写不可见则重算</small></div>
-  </div>
-  <div class="ucm-flow__steps">
-    <div class="ucm-step" data-step data-active="router"><strong>1. 请求进入 Prefill</strong><p>Router 先把请求送到 Prefill 实例。Prefill 的 UCM Connector 会先查共享存储，能复用的前缀不再重新计算。</p></div>
-    <div class="ucm-step" data-step data-active="prefill,plookup"><strong>2. Prefill 混合复用与计算</strong><p>命中部分从外部加载，未命中部分由 Prefill 计算。新完成的完整块通过 Cache Dump 和 Posix 写入共享存储。</p></div>
-    <div class="ucm-step" data-step data-active="shared"><strong>3. 写入共享存储</strong><p>SSD 或 NFS 上的文件成为双方共同可见的缓存对象。两侧模型、tokenizer、dtype、block size 和 KV 布局必须兼容。</p></div>
-    <div class="ucm-step" data-step data-active="router,decode"><strong>4. 请求进入 Decode</strong><p>Prefill 阶段完成后，Router 将原始提示词交给 Decode 实例。Decode 不接收对端地址，只看到同样的请求上下文。</p></div>
-    <div class="ucm-step" data-step data-active="decode,shared"><strong>5. Decode 查询</strong><p>Decode 侧 UCM Connector 用相同规则生成块 key，并在共享存储上做 prefix lookup。写入必须已经可见，查询才能命中。</p></div>
-    <div class="ucm-step" data-step data-active="dload"><strong>6. Decode 加载</strong><p>命中的块从共享 Posix 读入 Host，再进入 Decode 实例的 HBM。加载完成后才可进入 Attention。</p></div>
-    <div class="ucm-step" data-step data-active="generate"><strong>7. 生成输出</strong><p>Decode 使用加载的 KV 生成 token。若 Prefill 写入尚未完成或部分块缺失，请求仍可通过重算缺失前缀成功。</p></div>
-    <div class="ucm-step" data-step data-active="fallback"><strong>8. 不可见时的处理</strong><p>代理以 Prefill HTTP 响应作为阶段切换点，不等待持久化回执。因此共享存储交接要单独验证写入完成与 Decode 命中，不能只看请求成功。</p></div>
-  </div>
-</div>
-
 ## PD 分离：传输连接器与 UCM 组合
 
 在这条路径中，当前请求的 KV 由 Mooncake 等传输连接器直接从 Prefill 交给 Decode；UCM 只在 Prefill 侧负责跨请求的前缀复用。Decode 不读取 UCM 存储，因此缓存复用和 P/D 交接是两条独立链路。
@@ -130,7 +94,9 @@ PD 混合适用于中小规模部署或单实例服务。Prefill 与 Decode 共�
 
 ## 模型与设备如何适配
 
-UCM 不让存储层猜模型结构。Connector 在启动时注册每层 KV 张量的形状、步长、dtype 和设备地址，推导出 shard size 与 block size；Store 只处理字节数组和任务。不同模型的差异集中在“哪些 rank 写哪些数据、每个 token 占多少字节、能否按层传输”。
+为什么 UCM 不能定义一份“万能 KV 格式”，而要针对不同模型和设备单独适配？因为 KV Cache 不是通用数据：每个 token 占多少字节、K 和 V 怎么排列、哪些 rank 持有哪部分数据、能否按层独立传输，都由模型结构、并行策略和硬件共同决定。哪怕模型名相同，只要 TP 数、dtype 或层分配变化，同一段前缀在显存里的字节排布就不再一样。
+
+UCM 的做法是把这些差异隔离在 Connector 适配层：启动时注册每层 KV 张量的形状、步长、dtype 和设备地址，推导出 shard size 与 block size；Store 只处理字节数组和任务，不需要理解任何模型语义。适配做错不只是“慢一点”，而是正确性问题：不同布局的数据一旦被当成同一个块复用，Attention 会读到错位的 KV，输出直接错误。
 
 <div class="ucm-flow" data-stepflow>
   <div class="ucm-flow__header">
@@ -164,10 +130,10 @@ UCM 不让存储层猜模型结构。Connector 在启动时注册每层 KV 张�
 
 ### 常见模型形态
 
-| 模型形态 | KV 特征 | Cache|Posix 处理要点 |
+| 模型形态 | KV 特征 | UCM 适配要点 |
 | --- | --- | --- |
-| Dense GQA / MQA | 每 token 保存 K 与 V，大小约为 <code>2 × kv_heads × head_dim × dtype_bytes</code> | TP 分片，多 rank 保存；块大小按层张量推导 |
-| MLA | latent KV 与 rope 部分，每 token 约为 <code>(kv_lora_rank + qk_rope_head_dim) × dtype_bytes</code> | 数据量更小，TP 间共享，写者去重，容量收益明显 |
+| Dense GQA / MQA | 每 token 保存 K 与 V，大小约为 `2 × kv_heads × head_dim × dtype_bytes` | TP 分片，多 rank 保存；块大小按层张量推导 |
+| MLA | latent KV 与 rope 部分，每 token 约为 `(kv_lora_rank + qk_rope_head_dim) × dtype_bytes` | 数据量更小，TP 间共享，写者去重，容量收益明显 |
 | Hybrid 全注意力 + 线性注意力 | 除 KV 外还有 Mamba/SSM 状态块 | 多 KV group，状态块常用反向查找；load 失败重算受多 group 限制 |
 | MoE | KV 结构通常仍按 attention 层保存，专家权重不进入 KV | 数据量取决于 KV 层而非专家数；部署需关注 TP/EP 组合 |
 | PP 多 stage | 每个 stage 只持有部分层 | 独立 stage 目录，命中取所有 stage 的最短公共前缀 |
